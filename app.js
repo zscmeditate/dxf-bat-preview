@@ -27104,6 +27104,7 @@ var dist_default = DxfParser;
 var ARC_STEP = Math.PI / 36;
 var MAX_INSERT_DEPTH = 6;
 var MAX_SEGMENTS = 2e6;
+var MAX_RECTS = 2e4;
 function parseDxf(text) {
   const dxf = new dist_default().parseSync(text);
   if (!dxf || !Array.isArray(dxf.entities) || dxf.entities.length === 0) {
@@ -27267,6 +27268,8 @@ function parseDxf(text) {
   }
   walk(dxf.entities, [1, 0, 0, 1, 0, 0], 0);
   if (segments === 0) throw new Error("empty");
+  const span = Math.max(maxX - minX, maxY - minY, 1);
+  const rects = findAxisRects(positions, span * 1e-6);
   const cx = (minX + maxX) / 2;
   const cy = (minY + maxY) / 2;
   const centered = new Float32Array(positions.length);
@@ -27279,8 +27282,77 @@ function parseDxf(text) {
     positions: centered,
     width: maxX - minX,
     height: maxY - minY,
-    segments
+    segments,
+    rects
   };
+}
+function findAxisRects(positions, eps) {
+  const horiz = [];
+  const vert = [];
+  for (let i = 0; i < positions.length; i += 6) {
+    const x1 = positions[i];
+    const y1 = positions[i + 1];
+    const x2 = positions[i + 3];
+    const y2 = positions[i + 4];
+    const dx = Math.abs(x2 - x1);
+    const dy = Math.abs(y2 - y1);
+    if (dy <= eps) {
+      if (dx > eps) horiz.push({ y: (y1 + y2) / 2, a: Math.min(x1, x2), b: Math.max(x1, x2) });
+    } else if (dx <= eps) {
+      vert.push({ x: (x1 + x2) / 2, a: Math.min(y1, y2), b: Math.max(y1, y2) });
+    }
+  }
+  if (horiz.length < 2 || vert.length < 2) return [];
+  const bucket = (v) => Math.floor(v / eps);
+  const build = (segs, field) => {
+    const map = /* @__PURE__ */ new Map();
+    for (const s of segs) {
+      const k = bucket(s[field]);
+      const list = map.get(k);
+      if (list) list.push(s);
+      else map.set(k, [s]);
+    }
+    return map;
+  };
+  const lookup = (map, v) => {
+    const k = bucket(v);
+    const out = [];
+    for (let d = -1; d <= 1; d++) {
+      const list = map.get(k + d);
+      if (!list) continue;
+      for (const s of list) out.push(s);
+    }
+    return out;
+  };
+  const hMap = build(horiz, "y");
+  const vMap = build(vert, "x");
+  const sizes = /* @__PURE__ */ new Map();
+  for (const h of horiz) {
+    if (sizes.size >= MAX_RECTS) break;
+    for (const lv of lookup(vMap, h.a)) {
+      if (Math.abs(lv.x - h.a) > eps) continue;
+      let y2;
+      if (Math.abs(lv.a - h.y) <= eps) y2 = lv.b;
+      else if (Math.abs(lv.b - h.y) <= eps) y2 = lv.a;
+      else continue;
+      const lo = Math.min(h.y, y2);
+      const hi = Math.max(h.y, y2);
+      if (hi - lo <= eps) continue;
+      for (const rv of lookup(vMap, h.b)) {
+        if (Math.abs(rv.x - h.b) > eps) continue;
+        if (Math.abs(rv.a - lo) > eps || Math.abs(rv.b - hi) > eps) continue;
+        for (const top of lookup(hMap, y2)) {
+          if (Math.abs(top.y - y2) > eps) continue;
+          if (Math.abs(top.a - h.a) > eps || Math.abs(top.b - h.b) > eps) continue;
+          const w = h.b - h.a;
+          const hh = hi - lo;
+          sizes.set(`${Math.round(w / eps)}x${Math.round(hh / eps)}`, { w, h: hh });
+          break;
+        }
+      }
+    }
+  }
+  return Array.from(sizes.values());
 }
 function mul(m, n) {
   return [
@@ -27375,11 +27447,51 @@ function deBoor(knots, cps, p, t) {
   return d[p];
 }
 
+// src/cache.js
+var DB_NAME = "dxf-preview";
+var STORE = "session";
+var KEY = "last";
+var dbPromise = null;
+function openDb() {
+  if (!dbPromise) {
+    dbPromise = new Promise((resolve, reject) => {
+      const req = indexedDB.open(DB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(STORE)) db.createObjectStore(STORE);
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+  }
+  return dbPromise;
+}
+async function saveSession(data) {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE, "readwrite");
+    tx.objectStore(STORE).put(data, KEY);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error);
+  });
+}
+async function loadSession() {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE, "readonly");
+    const req = tx.objectStore(STORE).get(KEY);
+    req.onsuccess = () => resolve(req.result || null);
+    req.onerror = () => reject(req.error);
+  });
+}
+
 // src/main.js
 var PAGE_BG = 15659509;
 var TILE_BG = 16777215;
 var FIT_MARGIN = 1.07;
 var LINE_COLOR = 2042167;
+var CACHE_VERSION = 1;
 var $ = (id) => document.getElementById(id);
 var ui = {
   canvas: $("gl"),
@@ -27398,16 +27510,28 @@ var ui = {
   dirInput: $("dir-input"),
   modal: $("modal"),
   modalTitle: $("modal-title"),
-  stage: $("stage")
+  stage: $("stage"),
+  searchW: $("search-w"),
+  searchH: $("search-h"),
+  rectW: $("rect-w"),
+  rectH: $("rect-h"),
+  searchTol: $("search-tol"),
+  searchClear: $("search-clear"),
+  reparse: $("reparse")
 };
 var state = {
   items: [],
+  view: [],
+  bbox: null,
+  rect: null,
   page: 0,
   cols: 2,
   rows: 2,
   modal: null,
   loaded: false,
-  loadToken: 0
+  loadToken: 0,
+  // 当前数据来源：{ handle } 目录句柄（可重新扫描）或 { files } 内存中的文件列表
+  source: null
 };
 var renderer = new WebGLRenderer({ canvas: ui.canvas, antialias: true, alpha: true });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
@@ -27431,23 +27555,29 @@ function fitHalfHeight(item, aspect2) {
   const h = Math.max(item.height, 1e-6);
   return Math.max(h / 2, w / (2 * aspect2)) * FIT_MARGIN;
 }
+var LABEL_BAND = 26;
 function drawItem(item, rect, view) {
   const x = rect.left;
   const y = window.innerHeight - rect.bottom;
   const w = rect.width;
   const h = rect.height;
   if (w < 2 || h < 2) return;
-  const aspect2 = w / h;
-  const zoom = view ? view.zoom : 1;
-  const halfH = fitHalfHeight(item, aspect2) / zoom;
-  const halfW = halfH * aspect2;
-  const cx = view ? view.px : 0;
-  const cy = view ? view.py : 0;
   renderer.setScissorTest(true);
   renderer.setViewport(x, y, w, h);
   renderer.setScissor(x, y, w, h);
   renderer.setClearColor(TILE_BG, 1);
   renderer.clear(true, true, false);
+  const band = view ? 0 : Math.min(LABEL_BAND, h / 2);
+  const ih = h - band;
+  if (ih < 2) return;
+  const aspect2 = w / ih;
+  const zoom = view ? view.zoom : 1;
+  const halfH = fitHalfHeight(item, aspect2) / zoom;
+  const halfW = halfH * aspect2;
+  const cx = view ? view.px : 0;
+  const cy = view ? view.py : 0;
+  renderer.setViewport(x, y + band, w, ih);
+  renderer.setScissor(x, y + band, w, ih);
   camera.left = -halfW;
   camera.right = halfW;
   camera.top = halfH;
@@ -27473,7 +27603,7 @@ function draw() {
     const tiles = ui.grid.children;
     for (let i = 0; i < tiles.length; i++) {
       const tile = tiles[i];
-      const item = state.items[Number(tile.dataset.idx)];
+      const item = state.view[Number(tile.dataset.idx)];
       if (!item || !item.mesh) continue;
       drawItem(item, tile.getBoundingClientRect(), null);
     }
@@ -27490,13 +27620,131 @@ function buildItem(name, data) {
     mesh: new LineSegments(geometry, material),
     width: data.width,
     height: data.height,
-    segments: data.segments
+    segments: data.segments,
+    rects: data.rects || []
   };
 }
-function showEmpty(title, text) {
+function buildItemFromCache(record) {
+  if (record.error) return { name: record.name, error: record.error };
+  return buildItem(record.name, {
+    positions: new Float32Array(record.positions),
+    width: record.width,
+    height: record.height,
+    segments: record.segments,
+    rects: record.rects
+  });
+}
+function saveCurrentSession() {
+  if (!state.items.some((item) => !item.error)) return;
+  const items = state.items.map(
+    (item) => item.error ? { name: item.name, error: item.error } : {
+      name: item.name,
+      width: item.width,
+      height: item.height,
+      segments: item.segments,
+      rects: item.rects,
+      positions: item.geometry.attributes.position.array.buffer
+    }
+  );
+  const base = { v: CACHE_VERSION, savedAt: Date.now(), items };
+  saveSession({ ...base, handle: state.source && state.source.handle }).catch((err) => {
+    console.warn("[DXF] \u7F13\u5B58\u5199\u5165\u5931\u8D25\uFF08\u53EF\u80FD\u7A7A\u95F4\u4E0D\u8DB3\uFF09\uFF1A", err);
+  });
+}
+async function restoreSession() {
+  const token = ++state.loadToken;
+  const busyTimer = setTimeout(() => {
+    setProgress(0, 0);
+    ui.progressText.textContent = "\u6B63\u5728\u52A0\u8F7D\u4E0A\u6B21\u7684\u89E3\u6790\u7ED3\u679C\u2026";
+  }, 200);
+  let cached = null;
+  try {
+    cached = await loadSession();
+  } catch (err) {
+    console.warn("[DXF] \u8BFB\u53D6\u7F13\u5B58\u5931\u8D25\uFF1A", err);
+  }
+  clearTimeout(busyTimer);
+  if (token !== state.loadToken || !cached || cached.v !== CACHE_VERSION || !Array.isArray(cached.items)) {
+    setProgress(null);
+    return;
+  }
+  state.items = cached.items.map(buildItemFromCache);
+  state.view = state.items;
+  state.page = 0;
+  state.loaded = true;
+  state.source = cached.handle ? { handle: cached.handle } : null;
+  hideEmpty();
+  setProgress(null);
+  renderPage();
+}
+function showEmpty(title, text, reason = "") {
   ui.emptyTitle.textContent = title;
   ui.emptyText.textContent = text;
+  ui.empty.dataset.reason = reason;
   ui.empty.classList.remove("hidden");
+}
+function hideEmpty(reason) {
+  if (reason && ui.empty.dataset.reason !== reason) return;
+  ui.empty.classList.add("hidden");
+  ui.empty.dataset.reason = "";
+}
+var fmtNum = (v) => String(Math.round(v * 1e6) / 1e6);
+function matchDims(w, h, f) {
+  const k = 1 + f.tol / 100;
+  if (f.w !== null && !(w >= f.w / k && w <= f.w * k)) return false;
+  if (f.h !== null && !(h >= f.h / k && h <= f.h * k)) return false;
+  return true;
+}
+function hasFilter() {
+  return !!(state.bbox || state.rect);
+}
+function matchesFilter(item) {
+  if (item.error) return false;
+  if (state.bbox && !matchDims(item.width, item.height, state.bbox)) return false;
+  if (state.rect && !(item.rects || []).some((r) => matchDims(r.w, r.h, state.rect))) return false;
+  return true;
+}
+function describeDims(f) {
+  const dims = f.w !== null && f.h !== null ? `${fmtNum(f.w)} \xD7 ${fmtNum(f.h)}` : f.w !== null ? `\u5BBD ${fmtNum(f.w)}` : `\u9AD8 ${fmtNum(f.h)}`;
+  return `${dims} \xB1${fmtNum(f.tol)}%`;
+}
+function describeFilter() {
+  const parts = [];
+  if (state.bbox) parts.push(`\u5305\u56F4\u76D2 ${describeDims(state.bbox)}`);
+  if (state.rect) parts.push(`\u5185\u90E8\u77E9\u5F62 ${describeDims(state.rect)}`);
+  return parts.join(" \xB7 ");
+}
+function parseDim(raw) {
+  const v = parseFloat(raw);
+  return Number.isFinite(v) && v > 0 ? v : null;
+}
+function runSearch() {
+  const bw = parseDim(ui.searchW.value);
+  const bh = parseDim(ui.searchH.value);
+  const rw = parseDim(ui.rectW.value);
+  const rh = parseDim(ui.rectH.value);
+  if (bw === null && bh === null && rw === null && rh === null) {
+    clearSearch();
+    return;
+  }
+  const tol = Math.max(0, parseFloat(ui.searchTol.value) || 0);
+  state.bbox = bw === null && bh === null ? null : { w: bw, h: bh, tol };
+  state.rect = rw === null && rh === null ? null : { w: rw, h: rh, tol };
+  state.page = 0;
+  ui.searchClear.disabled = false;
+  renderPage();
+}
+function clearSearch() {
+  ui.searchW.value = "";
+  ui.searchH.value = "";
+  ui.rectW.value = "";
+  ui.rectH.value = "";
+  ui.searchTol.value = "2";
+  state.bbox = null;
+  state.rect = null;
+  state.page = 0;
+  ui.searchClear.disabled = true;
+  renderPage();
 }
 var progressHideTimer = 0;
 function setProgress(done, total) {
@@ -27518,12 +27766,13 @@ function setProgress(done, total) {
   }
 }
 function renderPage() {
+  state.view = hasFilter() ? state.items.filter(matchesFilter) : state.items;
   const per = state.cols * state.rows;
-  const total = state.items.length;
+  const total = state.view.length;
   const pageCount = Math.max(1, Math.ceil(total / per));
   if (state.page > pageCount - 1) state.page = pageCount - 1;
   const start = state.page * per;
-  const slice = state.items.slice(start, start + per);
+  const slice = state.view.slice(start, start + per);
   ui.grid.style.gridTemplateColumns = `repeat(${state.cols}, minmax(0, 1fr))`;
   ui.grid.style.gridTemplateRows = `repeat(${state.rows}, minmax(0, 1fr))`;
   const frag = document.createDocumentFragment();
@@ -27554,19 +27803,41 @@ function renderPage() {
   });
   ui.grid.replaceChildren(frag);
   const failed = state.items.reduce((n, item) => n + (item.error ? 1 : 0), 0);
-  ui.stats.textContent = total ? `\u5171 ${total} \u5F20 DXF${failed ? ` \xB7 ${failed} \u5F20\u89E3\u6790\u5931\u8D25` : ""}` : state.loaded ? "\u6CA1\u6709 DXF \u6587\u4EF6" : "\u672A\u9009\u62E9\u76EE\u5F55";
+  let statsText;
+  if (!state.items.length) {
+    statsText = state.loaded ? "\u6CA1\u6709 DXF \u6587\u4EF6" : "\u672A\u9009\u62E9\u76EE\u5F55";
+  } else if (hasFilter()) {
+    statsText = `\u547D\u4E2D ${total} \u5F20 / \u5171 ${state.items.length} \u5F20 \xB7 ${describeFilter()}`;
+  } else {
+    statsText = `\u5171 ${total} \u5F20 DXF${failed ? ` \xB7 ${failed} \u5F20\u89E3\u6790\u5931\u8D25` : ""}`;
+  }
+  ui.stats.textContent = statsText;
+  ui.stats.title = statsText;
+  if (hasFilter() && !total && state.items.length) {
+    showEmpty(
+      "\u6CA1\u6709\u5339\u914D\u7684\u56FE\u7EB8",
+      `\u5305\u56F4\u76D2 ${describeFilter()} \u4E0B\u6CA1\u6709\u4EFB\u4F55 DXF \u547D\u4E2D\uFF0C\u53EF\u653E\u5BBD\u5BB9\u5DEE\u6216\u6E05\u9664\u641C\u7D22\u3002`,
+      "filter"
+    );
+  } else {
+    hideEmpty("filter");
+  }
   ui.pageInfo.textContent = `${total ? state.page + 1 : 0} / ${pageCount}`;
   ui.prev.disabled = state.page <= 0;
   ui.next.disabled = total === 0 || state.page >= pageCount - 1;
+  ui.reparse.disabled = !(state.items.length || state.source);
   requestRender();
 }
 function resetForLoad() {
   state.items = [];
+  state.view = [];
   state.page = 0;
   closeModal();
   ui.grid.replaceChildren();
-  ui.empty.classList.add("hidden");
+  hideEmpty();
   ui.stats.textContent = "\u89E3\u6790\u4E2D\u2026";
+  ui.stats.title = "\u89E3\u6790\u4E2D\u2026";
+  ui.reparse.disabled = true;
   requestRender();
 }
 async function loadFiles(files, token = ++state.loadToken) {
@@ -27604,23 +27875,10 @@ async function loadFiles(files, token = ++state.loadToken) {
     if (token !== state.loadToken) return;
     setProgress(null);
     renderPage();
+    saveCurrentSession();
   }, 600);
 }
-async function pickDirectory() {
-  if (!window.showDirectoryPicker) {
-    ui.dirInput.click();
-    return;
-  }
-  let dir;
-  try {
-    dir = await window.showDirectoryPicker({ mode: "read" });
-  } catch (err) {
-    if (err && err.name !== "AbortError") console.warn(err);
-    return;
-  }
-  const token = ++state.loadToken;
-  resetForLoad();
-  setProgress(0, 0);
+async function scanDirectory(dir, token) {
   const files = [];
   const scan = async (handle, prefix) => {
     for await (const entry of handle.values()) {
@@ -27637,9 +27895,68 @@ async function pickDirectory() {
     }
   };
   await scan(dir, "");
+  return files;
+}
+async function ensureReadPermission(handle) {
+  if (!handle.queryPermission) return true;
+  const opts = { mode: "read" };
+  if (await handle.queryPermission(opts) === "granted") return true;
+  try {
+    return await handle.requestPermission(opts) === "granted";
+  } catch (err) {
+    console.warn("[DXF] \u76EE\u5F55\u6388\u6743\u5931\u8D25\uFF1A", err);
+    return false;
+  }
+}
+async function reparse() {
+  const source = state.source;
+  if (source && source.handle) {
+    if (!await ensureReadPermission(source.handle)) return;
+    const token = ++state.loadToken;
+    resetForLoad();
+    setProgress(0, 0);
+    let files;
+    try {
+      files = await scanDirectory(source.handle, token);
+    } catch (err) {
+      console.warn("[DXF] \u76EE\u5F55\u8BFB\u53D6\u5931\u8D25\uFF1A", err);
+      if (token !== state.loadToken) return;
+      setProgress(null);
+      showEmpty("\u65E0\u6CD5\u8BFB\u53D6\u4E0A\u6B21\u7684\u76EE\u5F55", "\u8BF7\u91CD\u65B0\u9009\u62E9\u76EE\u5F55\u540E\u518D\u8BD5\u3002");
+      return;
+    }
+    if (token !== state.loadToken) return;
+    files.sort(sortByName);
+    state.loaded = true;
+    loadFiles(files, token);
+    return;
+  }
+  if (source && source.files) {
+    loadFiles(source.files);
+    return;
+  }
+  pickDirectory();
+}
+async function pickDirectory() {
+  if (!window.showDirectoryPicker) {
+    ui.dirInput.click();
+    return;
+  }
+  let dir;
+  try {
+    dir = await window.showDirectoryPicker({ mode: "read" });
+  } catch (err) {
+    if (err && err.name !== "AbortError") console.warn(err);
+    return;
+  }
+  const token = ++state.loadToken;
+  resetForLoad();
+  setProgress(0, 0);
+  const files = await scanDirectory(dir, token);
   if (token !== state.loadToken) return;
   files.sort(sortByName);
   state.loaded = true;
+  state.source = { handle: dir };
   loadFiles(files, token);
 }
 function sortByName(a, b) {
@@ -27647,7 +27964,7 @@ function sortByName(a, b) {
 }
 function turnPage(delta) {
   const per = state.cols * state.rows;
-  const pageCount = Math.max(1, Math.ceil(state.items.length / per));
+  const pageCount = Math.max(1, Math.ceil(state.view.length / per));
   const next = Math.min(Math.max(state.page + delta, 0), pageCount - 1);
   if (next === state.page) return false;
   state.page = next;
@@ -27655,7 +27972,7 @@ function turnPage(delta) {
   return true;
 }
 function openModal(index) {
-  const item = state.items[index];
+  const item = state.view[index];
   if (!item || !item.mesh) return;
   state.modal = { item, view: { zoom: 1, px: 0, py: 0 } };
   ui.modalTitle.textContent = item.name;
@@ -27732,11 +28049,13 @@ function bindModalStage() {
 function bindUI() {
   $("pick").addEventListener("click", pickDirectory);
   $("pick-empty").addEventListener("click", pickDirectory);
+  ui.reparse.addEventListener("click", reparse);
   ui.dirInput.addEventListener("change", () => {
     const files = Array.from(ui.dirInput.files || []).filter((file) => /\.dxf$/i.test(file.name)).map((file) => ({ name: file.webkitRelativePath || file.name, read: () => file.text() }));
     files.sort(sortByName);
     ui.dirInput.value = "";
     state.loaded = true;
+    state.source = { files };
     loadFiles(files);
   });
   ui.layout.addEventListener("change", () => {
@@ -27748,6 +28067,16 @@ function bindUI() {
   });
   ui.prev.addEventListener("click", () => turnPage(-1));
   ui.next.addEventListener("click", () => turnPage(1));
+  $("search-go").addEventListener("click", runSearch);
+  ui.searchClear.addEventListener("click", clearSearch);
+  for (const input of [ui.searchW, ui.searchH, ui.searchTol]) {
+    input.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        runSearch();
+      }
+    });
+  }
   let wheelLock = 0;
   ui.grid.addEventListener(
     "wheel",
@@ -27790,6 +28119,7 @@ function bindUI() {
 renderer.setSize(window.innerWidth, window.innerHeight);
 bindUI();
 renderPage();
+restoreSession();
 /*! Bundled license information:
 
 three/build/three.core.js:

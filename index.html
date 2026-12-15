@@ -11,14 +11,15 @@
 
   <header class="toolbar">
     <div class="tb-side">
-      <div class="brand"><span class="brand-dot"></span>DXF批量预览</div>
+      <div class="brand"><span class="brand-dot"></span><span class="brand-name">DXF批量预览</span></div>
       <button id="pick" class="btn primary" type="button">选择目录</button>
+      <button id="reparse" class="btn" type="button" title="忽略缓存，重新读取并解析当前目录" disabled>重新解析</button>
       <input id="dir-input" type="file" webkitdirectory multiple hidden />
     </div>
 
     <div class="tb-center">
       <label class="field">
-        <span>布局</span>
+        <span class="field-label">布局</span>
         <select id="layout">
           <option value="1x1">1 × 1（1 张）</option>
           <option value="2x2" selected>2 × 2（4 张）</option>
@@ -28,7 +29,32 @@
           <option value="6x6">6 × 6（36 张）</option>
         </select>
       </label>
+
       <span id="stats" class="stats">未选择目录</span>
+
+      <div class="search">
+        <span class="sgroup">
+          <span class="sgroup-title" title="按图纸包围盒尺寸过滤">图纸</span>
+          <input id="search-w" class="num" type="number" step="any" min="0" inputmode="decimal" placeholder="宽" title="图纸包围盒宽度，留空不限制" />
+          <span class="sep">×</span>
+          <input id="search-h" class="num" type="number" step="any" min="0" inputmode="decimal" placeholder="高" title="图纸包围盒高度，留空不限制" />
+        </span>
+        <span class="sdivider"></span>
+        <span class="sgroup">
+          <span class="sgroup-title" title="按图纸内部是否存在该尺寸的矩形过滤">矩形</span>
+          <input id="rect-w" class="num" type="number" step="any" min="0" inputmode="decimal" placeholder="宽" title="图纸内矩形的宽度，留空不限制" />
+          <span class="sep">×</span>
+          <input id="rect-h" class="num" type="number" step="any" min="0" inputmode="decimal" placeholder="高" title="图纸内矩形的高度，留空不限制" />
+        </span>
+        <span class="sdivider"></span>
+        <span class="sgroup">
+          <span class="sgroup-title">容差</span>
+          <input id="search-tol" class="num tol" type="number" step="0.1" min="0" inputmode="decimal" value="2" title="容差百分比，两个条件共用" />
+          <span class="sep">%</span>
+        </span>
+        <button id="search-go" class="btn sm" type="button">搜索</button>
+        <button id="search-clear" class="btn sm" type="button" disabled>清除</button>
+      </div>
     </div>
 
     <div class="tb-side tb-right">

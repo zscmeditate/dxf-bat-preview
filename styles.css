@@ -57,6 +57,9 @@ body {
   backdrop-filter: blur(8px);
   border-bottom: 1px solid var(--line);
   z-index: 30;
+  /* 窗口过窄时允许横向滚动，避免搜索控件被完全裁掉 */
+  overflow-x: auto;
+  scrollbar-width: thin;
 }
 
 .brand {
@@ -138,6 +141,7 @@ body {
 }
 
 .field {
+  flex: none;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -165,9 +169,99 @@ body {
 }
 
 .stats {
+  flex: 0 1 auto;
+  min-width: 0;
   color: var(--muted);
   font-size: 13px;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ---------- 尺寸搜索 ---------- */
+
+.search {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+}
+
+.sgroup {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.sgroup-title {
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.sdivider {
+  width: 1px;
+  height: 16px;
+  background: var(--line);
+}
+
+.search .num {
+  width: 60px;
+  height: 24px;
+  padding: 0 6px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: #fff;
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 13px;
+  text-align: right;
+  appearance: textfield;
+  -moz-appearance: textfield;
+}
+
+.search .num:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.search .num::-webkit-outer-spin-button,
+.search .num::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+.search .num.tol {
+  width: 48px;
+}
+
+.sep {
+  color: #94a3b8;
+  font-size: 12px;
+}
+
+/* 窄屏下逐步让位，保证搜索控件完整可见 */
+@media (max-width: 1440px) {
+  .brand-name {
+    display: none;
+  }
+}
+
+@media (max-width: 1280px) {
+  .field-label {
+    display: none;
+  }
+}
+
+@media (max-width: 1100px) {
+  .sgroup-title {
+    display: none;
+  }
+
+  .search .num {
+    width: 52px;
+  }
 }
 
 /* 加载进度：居中悬浮面板 */
@@ -226,9 +320,9 @@ body {
   flex: 1;
 }
 
-/* 工具栏左右两组各占一半，中间组水平居中 */
+/* 左右两组等宽撑开，中间组（布局 + 统计 + 搜索）在窗口正中 */
 .tb-side {
-  flex: 1;
+  flex: 1 1 0;
   display: flex;
   align-items: center;
   gap: 12px;
@@ -236,8 +330,11 @@ body {
 }
 
 .tb-center {
+  flex: 0 1 auto;
+  min-width: 0;
   display: flex;
   align-items: center;
+  justify-content: center;
   gap: 12px;
 }
 

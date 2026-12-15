@@ -3,6 +3,7 @@ import DxfParser from 'dxf-parser';
 const ARC_STEP = Math.PI / 36; // 圆弧离散精度：5°
 const MAX_INSERT_DEPTH = 6;
 const MAX_SEGMENTS = 2000000; // 防止异常文件把浏览器内存撑爆
+const MAX_RECTS = 20000; // 矩形尺寸去重上限
 
 /*
  * 把 DXF 文本转换成可直接绘制的线段集合。
@@ -185,6 +186,10 @@ export function parseDxf(text) {
 
   if (segments === 0) throw new Error('empty');
 
+  // 用包围盒尺寸做相对精度，识别出图纸内的轴对齐矩形（只保留去重后的尺寸）
+  const span = Math.max(maxX - minX, maxY - minY, 1);
+  const rects = findAxisRects(positions, span * 1e-6);
+
   const cx = (minX + maxX) / 2;
   const cy = (minY + maxY) / 2;
   const centered = new Float32Array(positions.length);
@@ -199,7 +204,91 @@ export function parseDxf(text) {
     width: maxX - minX,
     height: maxY - minY,
     segments,
+    rects,
   };
+}
+
+/*
+ * 找出轴对齐（四边平行 X/Y 轴）的矩形。
+ * 判定要求四个角都有线段端点衔接，因此闭合多段线画出的矩形、以及 4 条独立直线围成的矩形都能识别；
+ * 返回去重后的尺寸列表，供“内部矩形”搜索使用。
+ */
+function findAxisRects(positions, eps) {
+  const horiz = [];
+  const vert = [];
+  for (let i = 0; i < positions.length; i += 6) {
+    const x1 = positions[i];
+    const y1 = positions[i + 1];
+    const x2 = positions[i + 3];
+    const y2 = positions[i + 4];
+    const dx = Math.abs(x2 - x1);
+    const dy = Math.abs(y2 - y1);
+    if (dy <= eps) {
+      if (dx > eps) horiz.push({ y: (y1 + y2) / 2, a: Math.min(x1, x2), b: Math.max(x1, x2) });
+    } else if (dx <= eps) {
+      vert.push({ x: (x1 + x2) / 2, a: Math.min(y1, y2), b: Math.max(y1, y2) });
+    }
+  }
+  if (horiz.length < 2 || vert.length < 2) return [];
+
+  const bucket = (v) => Math.floor(v / eps);
+  const build = (segs, field) => {
+    const map = new Map();
+    for (const s of segs) {
+      const k = bucket(s[field]);
+      const list = map.get(k);
+      if (list) list.push(s);
+      else map.set(k, [s]);
+    }
+    return map;
+  };
+  // 取相邻桶，避免浮点误差让本应重合的坐标落到不同桶
+  const lookup = (map, v) => {
+    const k = bucket(v);
+    const out = [];
+    for (let d = -1; d <= 1; d++) {
+      const list = map.get(k + d);
+      if (!list) continue;
+      for (const s of list) out.push(s);
+    }
+    return out;
+  };
+
+  const hMap = build(horiz, 'y');
+  const vMap = build(vert, 'x');
+  const sizes = new Map();
+
+  for (const h of horiz) {
+    if (sizes.size >= MAX_RECTS) break;
+    for (const lv of lookup(vMap, h.a)) {
+      if (Math.abs(lv.x - h.a) > eps) continue;
+      let y2;
+      if (Math.abs(lv.a - h.y) <= eps) y2 = lv.b;
+      else if (Math.abs(lv.b - h.y) <= eps) y2 = lv.a;
+      else continue;
+
+      const lo = Math.min(h.y, y2);
+      const hi = Math.max(h.y, y2);
+      if (hi - lo <= eps) continue;
+
+      for (const rv of lookup(vMap, h.b)) {
+        if (Math.abs(rv.x - h.b) > eps) continue;
+        if (Math.abs(rv.a - lo) > eps || Math.abs(rv.b - hi) > eps) continue;
+
+        for (const top of lookup(hMap, y2)) {
+          if (Math.abs(top.y - y2) > eps) continue;
+          if (Math.abs(top.a - h.a) > eps || Math.abs(top.b - h.b) > eps) continue;
+
+          const w = h.b - h.a;
+          const hh = hi - lo;
+          sizes.set(`${Math.round(w / eps)}x${Math.round(hh / eps)}`, { w, h: hh });
+          break;
+        }
+      }
+    }
+  }
+
+  return Array.from(sizes.values());
 }
 
 function mul(m, n) {
